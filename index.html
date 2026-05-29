@@ -1,0 +1,231 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>모바일 3D FPS 게임</title>
+    <style>
+        body { margin: 0; overflow: hidden; background-color: #000; font-family: sans-serif; user-select: none; touch-action: none; }
+        #crosshair {
+            position: absolute; top: 50%; left: 50%; width: 10px; height: 10px;
+            transform: translate(-50%, -50%); pointer-events: none; z-index: 10;
+        }
+        #crosshair::before, #crosshair::after { content: ''; position: absolute; background: red; }
+        #crosshair::before { top: 4px; left: -5px; width: 20px; height: 2px; }
+        #crosshair::after { top: -5px; left: 4px; width: 2px; height: 20px; }
+        
+        /* 모바일 UI 레이아웃 */
+        #ui { position: absolute; top: 20px; left: 20px; color: white; font-size: 20px; font-weight: bold; text-shadow: 2px 2px 4px #000; pointer-events: none; z-index: 10; }
+        
+        /* 가상 조이스틱 (좌측 하단) */
+        #joystick-zone { position: absolute; bottom: 40px; left: 40px; width: 120px; height: 120px; background: rgba(255,255,255,0.2); border-radius: 50%; z-index: 10; }
+        #joystick-stick { position: absolute; top: 35px; left: 35px; width: 50px; height: 50px; background: rgba(255,255,255,0.6); border-radius: 50%; transition: transform 0.05s; }
+        
+        /* 공격 버튼 (우측 하단) */
+        #fire-btn { position: absolute; bottom: 50px; right: 50px; width: 80px; height: 80px; background: rgba(255, 0, 0, 0.6); border: 3px solid white; border-radius: 50%; color: white; font-size: 18px; font-weight: bold; display: flex; justify-content: center; align-items: center; z-index: 10; }
+        #fire-btn:active { background: rgba(255, 0, 0, 0.9); transform: scale(0.95); }
+    </style>
+    <script src="https://cloudflare.com"></script>
+</head>
+<body>
+    <div id="crosshair"></div>
+    <div id="ui">점수: <span id="score">0</span></div>
+    
+    <!-- 모바일 조작 컨트롤러 -->
+    <div id="joystick-zone"><div id="joystick-stick"></div></div>
+    <div id="fire-btn">발사</div>
+
+    <script>
+        let scene, camera, renderer, targets = [], bullets = [], score = 0;
+        let player = new THREE.Object3D();
+        let moveX = 0, moveZ = 0; // 조이스틱 이동 값
+        let lookX = 0, lookY = 0; // 화면 회전 값
+
+        // 조이스틱 변수
+        const joystickZone = document.getElementById('joystick-zone');
+        const joystickStick = document.getElementById('joystick-stick');
+        let joystickActive = false, touchStartX = 0, touchStartY = 0;
+
+        function init() {
+            scene = new THREE.Scene();
+            scene.background = new THREE.Color(0x1a1a2e);
+            scene.fog = new THREE.FogExp2(0x1a1a2e, 0.02);
+
+            camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 1000);
+            player.add(camera);
+            player.position.set(0, 2, 0);
+            scene.add(player);
+
+            const light = new THREE.HemisphereLight(0xffffff, 0x444444, 1.2);
+            light.position.set(0, 20, 0);
+            scene.add(light);
+
+            // 바닥 그리드
+            const grid = new THREE.GridHelper(100, 50, 0xff007f, 0x444444);
+            scene.add(grid);
+
+            // 단순 총 모형
+            const gunGeo = new THREE.BoxGeometry(0.1, 0.1, 0.4);
+            const gunMat = new THREE.MeshLambertMaterial({ color: 0x333333 });
+            const gun = new THREE.Mesh(gunGeo, gunMat);
+            gun.position.set(0.15, -0.2, -0.4);
+            camera.add(gun);
+
+            renderer = new THREE.WebGLRenderer({ antialias: true });
+            renderer.setSize(window.innerWidth, window.innerHeight);
+            document.body.appendChild(renderer.domElement);
+
+            for (let i = 0; i < 8; i++) spawnTarget();
+
+            // 모바일 터치 이벤트 리스너
+            setupMobileControls();
+
+            window.addEventListener('resize', onWindowResize);
+            animate();
+        }
+
+        // 모바일 터치 입력 처리 (화면 좌측: 이동, 화면 우측: 시점 회전)
+        function setupMobileControls() {
+            // 1. 좌측 조이스틱 제어
+            joystickZone.addEventListener('touchstart', (e) => {
+                joystickActive = true;
+                const touch = e.touches[0];
+                const rect = joystickZone.getBoundingClientRect();
+                touchStartX = rect.left + rect.width / 2;
+                touchStartY = rect.top + rect.height / 2;
+            });
+
+            window.addEventListener('touchmove', (e) => {
+                if (!joystickActive) return;
+                
+                // 조이스틱 터치 찾기
+                let touch = null;
+                for(let i=0; i<e.touches.length; i++) {
+                    if(e.touches[i].clientX < window.innerWidth / 2) {
+                        touch = e.touches[i];
+                        break;
+                    }
+                }
+                if(!touch) return;
+
+                let deltaX = touch.clientX - touchStartX;
+                let deltaY = touch.clientY - touchStartY;
+                const distance = Math.min(Math.sqrt(deltaX*deltaX + deltaY*deltaY), 40);
+                
+                const angle = Math.atan2(deltaY, deltaX);
+                const stickX = Math.cos(angle) * distance;
+                const stickY = Math.sin(angle) * distance;
+
+                joystickStick.style.transform = `translate(${stickX}px, ${stickY}px)`;
+
+                // 이동 벡터 설정 (Three.js 기준 방향 반영)
+                moveX = stickX / 40;
+                moveZ = stickY / 40;
+            });
+
+            window.addEventListener('touchend', (e) => {
+                // 좌측 터치가 끝나면 멈춤
+                let leftTouchActive = false;
+                for(let i=0; i<e.touches.length; i++) {
+                    if(e.touches[i].clientX < window.innerWidth / 2) leftTouchActive = true;
+                }
+                if(!leftTouchActive) {
+                    joystickActive = false;
+                    joystickStick.style.transform = 'translate(0px, 0px)';
+                    moveX = 0; moveZ = 0;
+                }
+            });
+
+            // 2. 우측 화면 드래그 시점 회전
+            let lastLookX = 0, lastLookY = 0, lookActive = false;
+            window.addEventListener('touchstart', (e) => {
+                const touch = e.touches[e.touches.length - 1];
+                if (touch.clientX > window.innerWidth / 2 && e.target.id !== 'fire-btn') {
+                    lookActive = true;
+                    lastLookX = touch.clientX;
+                    lastLookY = touch.clientY;
+                }
+            });
+
+            window.addEventListener('touchmove', (e) => {
+                if (!lookActive) return;
+                let touch = null;
+                for(let i=0; i<e.touches.length; i++) {
+                    if(e.touches[i].clientX > window.innerWidth / 2) { touch = e.touches[i]; break; }
+                }
+                if(!touch) return;
+
+                let diffX = touch.clientX - lastLookX;
+                let diffY = touch.clientY - lastLookY;
+
+                player.rotation.y -= diffX * 0.005;
+                camera.rotation.x -= diffY * 0.005;
+                camera.rotation.x = Math.max(-Math.PI/3, Math.min(Math.PI/3, camera.rotation.x));
+
+                lastLookX = touch.clientX;
+                lastLookY = touch.clientY;
+            });
+
+            // 3. 발사 버튼
+            document.getElementById('fire-btn').addEventListener('touchstart', (e) => {
+                e.preventDefault();
+                shoot();
+            });
+        }
+
+        function spawnTarget() {
+            const geo = new THREE.BoxGeometry(2, 2, 2);
+            const mat = new THREE.MeshLambertMaterial({ color: 0x00f0ff });
+            const mesh = new THREE.Mesh(geo, mat);
+            mesh.position.set((Math.random() - 0.5) * 40, 1, (Math.random() - 0.5) * 40);
+            scene.add(mesh);
+            targets.push(mesh);
+        }
+
+        function shoot() {
+            const geo = new THREE.SphereGeometry(0.1, 8, 8);
+            const mat = new THREE.MeshBasicMaterial({ color: 0xfff000 });
+            const bullet = new THREE.Mesh(geo, mat);
+
+            const vector = new THREE.Vector3(0, 0, -1).applyQuaternion(camera.quaternion).applyQuaternion(player.quaternion);
+            bullet.position.copy(player.position);
+            bullet.velocity = vector.normalize().multiplyScalar(1.2);
+
+            scene.add(bullet);
+            bullets.push(bullet);
+        }
+
+        function animate() {
+            requestAnimationFrame(animate);
+
+            // 플레이어 이동 (카메라 정면 방향 기준 이동 계산)
+            if (moveX !== 0 || moveZ !== 0) {
+                const forward = new THREE.Vector3(0, 0, -1).applyQuaternion(player.quaternion);
+                const right = new THREE.Vector3(1, 0, 0).applyQuaternion(player.quaternion);
+                
+                forward.y = 0; right.y = 0;
+                forward.normalize(); right.normalize();
+
+                player.position.addScaledVector(forward, -moveZ * 0.15);
+                player.position.addScaledVector(right, moveX * 0.15);
+            }
+
+            // 총알 이동 및 충돌 처리
+            for (let i = bullets.length - 1; i >= 0; i--) {
+                const b = bullets[i];
+                b.position.add(b.velocity);
+
+                if (b.position.distanceTo(player.position) > 60) {
+                    scene.remove(b); bullets.splice(i, 1); continue;
+                }
+
+                for (let j = targets.length - 1; j >= 0; j--) {
+                    const t = targets[j];
+                    if (b.position.distanceTo(t.position) < 1.5) {
+                        scene.remove(t); targets.splice(j, 1);
+                        scene.remove(b); bullets.splice(i, 1);
+                        score += 10;
+                        document.getElementById('score').innerText = score;
+                        spawnTarget();
+                        break;
+                    }
